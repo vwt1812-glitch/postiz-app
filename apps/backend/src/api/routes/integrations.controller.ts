@@ -63,7 +63,7 @@ export class IntegrationsController {
     try {
       return (await client.channels(org.id)).filter(c => c.service === service)
         .map(c => ({ id: c.id, name: c.displayName || c.name, handle: c.name,
-          available: !c.isDisconnected && !c.isLocked && !c.isQueuePaused }));
+          available: !c.isDisconnected && !c.isLocked && !c.isQueuePaused && c.allowedActions.includes('scheduleUpdates') }));
     } catch { return { error: 'Buffer channels could not be loaded. Check the server configuration.' }; }
   }
 

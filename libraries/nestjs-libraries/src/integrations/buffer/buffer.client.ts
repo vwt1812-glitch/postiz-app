@@ -13,6 +13,7 @@ export async function assertBufferWorkspace(organizationId: string) {
 export type BufferChannel = {
   id: string; name: string; displayName?: string; service: string; avatar: string;
   organizationId: string; isDisconnected: boolean; isLocked: boolean; isQueuePaused: boolean;
+  allowedActions: string[];
 };
 
 export class BufferClient {
@@ -64,7 +65,7 @@ export class BufferClient {
     if (!organizationId) throw new Error('Buffer organization is not configured.');
     const { channels } = await this.queryWithKey<{ channels: BufferChannel[] }>(
       `query Channels($input: ChannelsInput!) { channels(input: $input) {
-        id name displayName service avatar organizationId isDisconnected isLocked isQueuePaused
+        id name displayName service avatar organizationId isDisconnected isLocked isQueuePaused allowedActions
       } }`, { input: { organizationId } }, apiKey);
     const allowed = (process.env.BUFFER_CHANNEL_IDS || '').split(',').map(x => x.trim()).filter(Boolean);
     // Explicit allowlist prevents accidental publication on additional accounts.
@@ -74,7 +75,7 @@ export class BufferClient {
 
   async channel(id: string, service: string, workspaceId?: string) {
     const channel = (await this.channels(workspaceId)).find(c => c.id === id && c.service === service);
-    if (!channel || channel.isDisconnected || channel.isLocked || channel.isQueuePaused) {
+    if (!channel || channel.isDisconnected || channel.isLocked || channel.isQueuePaused || !channel.allowedActions?.includes('scheduleUpdates')) {
       throw new Error('Buffer channel is unavailable, disconnected, locked or paused.');
     }
     return channel;

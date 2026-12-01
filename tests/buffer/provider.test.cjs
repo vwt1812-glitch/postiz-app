@@ -171,13 +171,15 @@ test('client uses fixed GraphQL endpoint and redacts remote errors without retry
   assert.equal(count, 1);
 });
 test('discovery enforces organization, allowlist, platform and channel availability', async () => {
-  const channels = ['x1', 'x2', 't1', 'other'].map(id => ({ id, service: id === 't1' ? 'tiktok' : 'twitter', organizationId: 'buffer-org' }));
+  const channels = ['x1', 'x2', 't1', 'other'].map(id => ({ id, service: id === 't1' ? 'tiktok' : 'twitter', organizationId: 'buffer-org', allowedActions:['scheduleUpdates'] }));
   const client = new BufferClient(async () => ({ ok: true, json: async () => ({ data: { channels } }) }));
   assert.equal((await client.channels()).length, 3);
   await assert.rejects(() => client.channel('t1', 'twitter'));
   channels[0].isDisconnected = true;
   await assert.rejects(() => client.channel('x1', 'twitter'));
   assert.equal((await client.channel('x2', 'twitter')).id, 'x2');
+  channels[1].allowedActions=[];
+  await assert.rejects(() => client.channel('x2', 'twitter'));
 });
 
 test('workspace secrets use random authenticated encryption bound to the workspace', async () => {
@@ -206,7 +208,7 @@ test('separate workspace discovery, authentication, publishing and status use on
   const client=new BufferClient(async(_,options)=>{
     const body=JSON.parse(options.body);requests.push({authorization:options.headers.Authorization,body});
     if(body.query.includes('Channels('))return {ok:true,json:async()=>({data:{channels:[
-      {id:'new-x',service:'twitter',organizationId:'second-buffer',name:'New X'},
+      {id:'new-x',service:'twitter',organizationId:'second-buffer',name:'New X',allowedActions:['scheduleUpdates']},
       {id:'wrong-org',service:'twitter',organizationId:'buffer-org'},
     ]}})};
     if(body.query.includes('mutation'))return {ok:true,json:async()=>({data:{createPost:{post:{id:'own-post'}}}})};
