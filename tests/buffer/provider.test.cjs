@@ -9,6 +9,8 @@ const ts = dependencies('typescript');
 const root = path.resolve('libraries/nestjs-libraries/src');
 class BadBody extends Error { constructor(_id, _json, _body, message) { super(message); this.nonRetryable = true; } }
 const cache = new Map();
+const workspaceRows = new Map();
+let membership = { role: 'ADMIN', disabled: false };
 function load(relative) {
   const filename = path.resolve(root, relative);
   if (cache.has(filename)) return cache.get(filename);
@@ -17,6 +19,11 @@ function load(relative) {
   assert.deepEqual(output.diagnostics.filter(d => d.category === ts.DiagnosticCategory.Error), []);
   const module = { exports: {} };
   const mocks = {
+    '@prisma/client': { PrismaClient: class {
+      bufferWorkspace = { findUnique: async ({where}) => workspaceRows.get(where.organizationId),
+        upsert: async ({where, create, update}) => { workspaceRows.set(where.organizationId, workspaceRows.has(where.organizationId) ? {...workspaceRows.get(where.organizationId), ...update} : create); } };
+      userOrganization = { findUnique: async () => membership };
+    } },
     '../social.abstract': { SocialAbstract: class {}, BadBody },
     './buffer.delivery': { BufferDeliveryStore: class {} },
     '../../dtos/posts/providers-settings/buffer.dto': { BufferDto: class {} },
@@ -96,7 +103,7 @@ test('read-only status polling differentiates pending, sent, failure and reminde
   await assert.rejects(() => f.provider.checkPostStatus('', pending, integration), /mismatch/);
 });
 test('workspace, media, polls, unsupported settings and limits reject before mutation', async () => {
-  assert.throws(() => assertBufferWorkspace('attacker'));
+  await assert.rejects(() => assertBufferWorkspace('attacker'));
   const f = fixture('tiktok');
   for (const media of [[], [{ path: 'https://media.example.org/a.jpg' }], [{ path: 'https://private.example.org/a.mp4' }], [{ path: 'http://media.example.org/a.mp4' }], [{ path: 'https://media.example.org/a.mp4?token=secret' }]]) {
     await assert.rejects(() => f.provider.postPending('t1', '', [{ ...f.post, media }], { ...integration, internalId: 't1' }));
@@ -171,4 +178,51 @@ test('discovery enforces organization, allowlist, platform and channel availabil
   channels[0].isDisconnected = true;
   await assert.rejects(() => client.channel('x1', 'twitter'));
   assert.equal((await client.channel('x2', 'twitter')).id, 'x2');
+});
+
+test('workspace secrets use random authenticated encryption bound to the workspace', async () => {
+  process.env.JWT_SECRET = 'isolated-test-encryption-secret';
+  const {encryptBufferKey,decryptBufferKey,writeBufferWorkspace}=load('integrations/buffer/buffer.workspace.ts');
+  const a=encryptBufferKey('second','own-key');
+  assert.notEqual(a,encryptBufferKey('second','own-key'));
+  assert.equal(decryptBufferKey('second',a),'own-key');
+  assert.throws(()=>decryptBufferKey('other',a));
+  const bytes=Buffer.from(a,'base64');bytes[15]^=1;
+  assert.throws(()=>decryptBufferKey('second',bytes.toString('base64')));
+  membership={role:'USER',disabled:false};
+  await assert.rejects(()=>writeBufferWorkspace('second','user','own-key','second-buffer'));
+  membership={role:'ADMIN',disabled:true};
+  await assert.rejects(()=>writeBufferWorkspace('second','user','own-key','second-buffer'));
+  membership={role:'ADMIN',disabled:false};
+  await writeBufferWorkspace('second','user','own-key','second-buffer');
+  assert.notEqual(workspaceRows.get('second').encryptedApiKey,'own-key');
+});
+
+test('separate workspace discovery, authentication, publishing and status use only its own access', async () => {
+  process.env.JWT_SECRET = 'isolated-test-encryption-secret';
+  const {writeBufferWorkspace}=load('integrations/buffer/buffer.workspace.ts');
+  await writeBufferWorkspace('second','admin','second-key','second-buffer');
+  const requests=[];
+  const client=new BufferClient(async(_,options)=>{
+    const body=JSON.parse(options.body);requests.push({authorization:options.headers.Authorization,body});
+    if(body.query.includes('Channels('))return {ok:true,json:async()=>({data:{channels:[
+      {id:'new-x',service:'twitter',organizationId:'second-buffer',name:'New X'},
+      {id:'wrong-org',service:'twitter',organizationId:'buffer-org'},
+    ]}})};
+    if(body.query.includes('mutation'))return {ok:true,json:async()=>({data:{createPost:{post:{id:'own-post'}}}})};
+    return {ok:true,json:async()=>({data:{post:{id:'own-post',channelId:'new-x',status:'sent',schedulingType:'automatic'}}})};
+  });
+  assert.equal((await client.channels('second'))[0].id,'new-x');
+  assert.equal((await client.channels('second')).length,1);
+  await assert.rejects(()=>client.channels('unconfigured'));
+  await assert.rejects(()=>client.channel('wrong-org','twitter','second'));
+  const f=fixture();f.provider.client=client;
+  const auth=await f.provider.authenticate({code:Buffer.from(JSON.stringify({channelId:'new-x',organizationId:'workspace'})).toString('base64'),codeVerifier:'',organizationId:'second'});
+  assert.equal(auth.id,'new-x');
+  assert.equal(typeof await f.provider.authenticate({code:'',codeVerifier:''}),'string');
+  const target={id:'own-integration',organizationId:'second',internalId:'new-x'};
+  await f.provider.postPending('new-x','',[f.post],target);
+  assert.equal((await f.provider.checkPostStatus('',{bufferPostId:'own-post',channelId:'new-x'},target)).status,'completed');
+  assert.ok(requests.every(x=>x.authorization==='Bearer second-key'));
+  assert.ok(requests.filter(x=>x.body.query.includes('Channels(')).every(x=>x.body.variables.input.organizationId==='second-buffer'));
 });

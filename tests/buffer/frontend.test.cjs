@@ -52,3 +52,24 @@ test('discovery errors stay visible and prevent channel selection', async () => 
   await waitFor(() => assert.match(screen.getByRole('alert').textContent, /could not be loaded/));
   assert.equal(screen.getByRole('combobox').disabled, true);
 });
+
+test('an unconfigured workspace can save its own key and discover newly connected channels', async () => {
+  let configured=false;
+  request=async(url,options)=>{
+    if(url==='/integrations/buffer/settings'){
+      assert.equal(JSON.parse(options.body).apiKey,'own-test-key');configured=true;
+      return {ok:true,json:async()=>({configured:true})};
+    }
+    return {ok:true,json:async()=>configured?[{id:'new-x',name:'New channel',handle:'new',available:true}]:{configured:false}};
+  };
+  const values=mount();
+  const input=await screen.findByLabelText('Buffer API key');
+  assert.equal(input.type,'password');
+  fireEvent.change(input,{target:{value:'own-test-key'}});
+  fireEvent.click(screen.getByRole('button',{name:'Save Buffer connection'}));
+  await screen.findByRole('option',{name:/New channel/});
+  assert.equal(screen.queryByLabelText('Buffer API key'),null);
+  assert.equal(values().apiKey,undefined);
+  fireEvent.change(screen.getByRole('combobox'),{target:{value:'new-x'}});
+  assert.equal(values().channelId,'new-x');
+});

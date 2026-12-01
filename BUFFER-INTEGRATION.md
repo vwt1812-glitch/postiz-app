@@ -1,5 +1,11 @@
 # Buffer-Fork für das Stadtratsbüro
 
+## Getrennte Buffer-Zugänge pro Postiz-Organisation
+
+Zusätzliche Postiz-Organisationen können unter „Add Channel“ → „X via Buffer“ bzw. „TikTok via Buffer“ einen eigenen Buffer-API-Key eintragen. Nur aktive Administratoren dieser Organisation dürfen den Zugang konfigurieren. Bei mehreren Buffer-Organisationen wird vor dem Speichern eine Auswahl verlangt.
+Der Key wird mit AES-256-GCM und zufälligem IV verschlüsselt in `BufferWorkspace` gespeichert; die Verschlüsselung ist an die Postiz-Organisation gebunden und verwendet einen aus dem vorhandenen `JWT_SECRET` abgeleiteten Schlüssel. Der Key wird nicht an den Browser zurückgegeben. `JWT_SECRET` und Datenbank müssen für eine Wiederherstellung zusammen gesichert werden.
+Die Kanalliste wird für diese Zugänge jeweils aus der gewählten Buffer-Organisation geladen. Neue Kanäle brauchen keine serverweite Freigabeliste mehr. Verbindung, Veröffentlichung und Statusabfragen verwenden durchgehend den Zugang der aktuellen Postiz-Organisation. Der bisherige, durch den Administrator konfigurierte Dateizugang und dessen Kanalliste bleiben auf seine ursprüngliche Postiz-Organisation begrenzt.
+
 ## Thumbnail-Update vom 27.11.2026
 
 Die Installation auf dem Pi erfolgte am 26.11.2026. Der Nutzer hat anschließend erfolgreiche Veröffentlichungen über beide Buffer-Provider bestätigt.

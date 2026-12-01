@@ -27,3 +27,29 @@ test('PostgreSQL permanent claim survives concurrency and a new connection', { s
     await Promise.all([...connections, verification].map(c => c.$disconnect()));
   }
 });
+
+test('workspace credentials persist encrypted and stay isolated in PostgreSQL', { skip: process.env.BUFFER_TEST_DATABASE !== 'true' }, async () => {
+  const {PrismaClient}=require('@prisma/client');const ts=require('typescript');
+  const clients=[];
+  class TrackedPrisma extends PrismaClient {constructor(){super();clients.push(this);}}
+  const module={exports:{}};
+  process.env.JWT_SECRET='isolated-postgres-workspace-secret';
+  const code=ts.transpileModule(fs.readFileSync('libraries/nestjs-libraries/src/integrations/buffer/buffer.workspace.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+  vm.runInNewContext(code,{module,exports:module.exports,process,Buffer,require:n=>n==='@prisma/client'?{PrismaClient:TrackedPrisma}:require(n)});
+  const p=new PrismaClient();const ids=[randomUUID(),randomUUID()];
+  try{
+    for(let i=0;i<ids.length;i++){
+      await p.organization.create({data:{id:ids[i],name:'Isolated Buffer test'}});
+      await p.bufferWorkspace.create({data:{organizationId:ids[i],bufferOrganizationId:'buffer-'+i,encryptedApiKey:module.exports.encryptBufferKey(ids[i],'key-'+i)}});
+    }
+    assert.equal((await module.exports.readBufferWorkspace(ids[0])).apiKey,'key-0');
+    assert.equal((await module.exports.readBufferWorkspace(ids[1])).apiKey,'key-1');
+    assert.equal(await module.exports.readBufferWorkspace(randomUUID()),undefined);
+    const stored=await p.bufferWorkspace.findUniqueOrThrow({where:{organizationId:ids[0]}});
+    assert.notEqual(stored.encryptedApiKey,'key-0');
+    assert.throws(()=>module.exports.decryptBufferKey(ids[1],stored.encryptedApiKey));
+  }finally{
+    await p.organization.deleteMany({where:{id:{in:ids}}});
+    await Promise.all([...clients,p].map(c=>c.$disconnect()));
+  }
+});

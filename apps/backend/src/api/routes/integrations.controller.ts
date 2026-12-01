@@ -1,7 +1,10 @@
 import dayjs from 'dayjs';
 import { assertBufferWorkspace, BufferClient, isBufferProvider } from '@gitroom/nestjs-libraries/integrations/buffer/buffer.client';
+import { assertBufferAdmin, writeBufferWorkspace } from '@gitroom/nestjs-libraries/integrations/buffer/buffer.workspace';
 import {
   Body,
+  BadRequestException,
+  ForbiddenException,
   Controller,
   Delete,
   Get,
@@ -53,14 +56,39 @@ export class IntegrationsController {
   @Get('/buffer/channels/:provider')
   @CheckPolicies([AuthorizationActions.Create, Sections.CHANNEL])
   async bufferChannels(@GetOrgFromRequest() org: Organization, @Param('provider') provider: string) {
-    assertBufferWorkspace(org.id);
     if (!isBufferProvider(provider)) return [];
+    const client = new BufferClient();
+    if (!(await client.configured(org.id))) return { configured: false };
     const service = provider === 'x-buffer' ? 'twitter' : 'tiktok';
     try {
-      return (await new BufferClient().channels()).filter(c => c.service === service)
+      return (await client.channels(org.id)).filter(c => c.service === service)
         .map(c => ({ id: c.id, name: c.displayName || c.name, handle: c.name,
           available: !c.isDisconnected && !c.isLocked && !c.isQueuePaused }));
     } catch { return { error: 'Buffer channels could not be loaded. Check the server configuration.' }; }
+  }
+
+  @Post('/buffer/settings')
+  @CheckPolicies([AuthorizationActions.Create, Sections.ADMIN])
+  async bufferSettings(@GetOrgFromRequest() org: Organization, @GetUserFromRequest() user: User, @Body() body: any) {
+    try { await assertBufferAdmin(org.id, user.id); }
+    catch { throw new ForbiddenException('Only workspace administrators can configure Buffer.'); }
+    if (org.id === process.env.BUFFER_POSTIZ_ORGANIZATION_ID) {
+      throw new BadRequestException('This workspace uses an administrator-managed Buffer connection.');
+    }
+    const apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : '';
+    if (!apiKey || apiKey.length > 4096 || /[\s\x00-\x1f]/.test(apiKey)) throw new BadRequestException('Enter a valid Buffer API key.');
+    let organizations: Array<{id: string; name: string}>;
+    try { organizations = await new BufferClient().organizations(apiKey); }
+    catch { throw new BadRequestException('Buffer could not verify this key. Check its access and try again.'); }
+    if (!organizations.length) throw new BadRequestException('This key has no accessible Buffer organizations.');
+    const selected = organizations.find(o => o.id === body?.bufferOrganizationId) ||
+      (!body?.bufferOrganizationId && organizations.length === 1 ? organizations[0] : undefined);
+    if (!selected) {
+      if (body?.bufferOrganizationId) throw new BadRequestException('Buffer organization is not accessible with this key.');
+      return { organizations };
+    }
+    await writeBufferWorkspace(org.id, user.id, apiKey, selected.id);
+    return { configured: true };
   }
 
   @Post('/provider/:id/connect')
@@ -262,7 +290,7 @@ export class IntegrationsController {
       migrateTo || integration
     );
 
-    if (isBufferProvider(migrateTo || integration)) assertBufferWorkspace(org.id);
+    if (isBufferProvider(migrateTo || integration)) await assertBufferWorkspace(org.id);
 
     if (integrationProvider.externalUrl && !externalUrl) {
       throw new Error('Missing external url');

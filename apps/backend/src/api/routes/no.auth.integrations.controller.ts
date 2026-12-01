@@ -81,7 +81,7 @@ export class NoAuthIntegrationsController {
     }
 
     if (isBufferProvider(integration)) {
-      assertBufferWorkspace(organization);
+      await assertBufferWorkspace(organization);
       // Custom-field callbacks normally skip the OAuth verifier. Buffer connections
       // still require a single-use state issued to the authorized workspace.
       if (!(await ioRedis.getdel(`login:${body.state}`))) {
@@ -135,6 +135,7 @@ export class NoAuthIntegrationsController {
             code: body.code,
             codeVerifier: getCodeVerifier,
             refresh: body.refresh,
+            ...(isBufferProvider(integration) ? { organizationId: organization } : {}),
           },
           details ? JSON.parse(details) : undefined
         );

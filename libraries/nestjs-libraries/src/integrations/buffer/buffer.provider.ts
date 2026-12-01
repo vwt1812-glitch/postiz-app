@@ -25,10 +25,12 @@ export abstract class BufferProvider extends SocialAbstract implements SocialPro
   }
   async generateAuthUrl() { const state = randomUUID(); return { url: state, state, codeVerifier: randomUUID() }; }
   async refreshToken(): Promise<AuthTokenDetails> { throw this.failure('Reconnect the Buffer channel after updating the server key.'); }
-  async authenticate(params: { code: string; codeVerifier: string }) {
+  async authenticate(params: { code: string; codeVerifier: string; organizationId?: string }) {
     try {
+      if (!params.organizationId) throw new Error('Missing workspace context');
+      await assertBufferWorkspace(params.organizationId);
       const { channelId } = JSON.parse(Buffer.from(params.code, 'base64').toString('utf8'));
-      const channel = await this.client.channel(channelId, this.service);
+      const channel = await this.client.channel(channelId, this.service, params.organizationId);
       return { id: channel.id, name: channel.displayName || channel.name, username: channel.name,
         picture: channel.avatar, accessToken: 'server-buffer', refreshToken: '', expiresIn: 0 };
     } catch { return 'Buffer channel could not be verified. Check server configuration.'; }
@@ -71,7 +73,7 @@ export abstract class BufferProvider extends SocialAbstract implements SocialPro
   async post(): Promise<PostResponse[]> { throw this.failure('Buffer requires a current Postiz pending-status workflow.'); }
 
   async postPending(id: string, _token: string, posts: PostDetails<BufferDto>[], integration: Integration): Promise<PostResponse[]> {
-    assertBufferWorkspace(integration.organizationId);
+    await assertBufferWorkspace(integration.organizationId);
     if (id !== integration.internalId) throw this.failure('Buffer integration channel mismatch.');
     if (posts.length !== 1) throw this.failure('Buffer accepts one post per delivery.');
     const post = posts[0];
@@ -83,7 +85,7 @@ export abstract class BufferProvider extends SocialAbstract implements SocialPro
     if (post.poll) throw this.failure('Buffer polls are not supported.');
     // Reject unsupported settings rather than silently changing publishing semantics.
     if (Object.keys(post.settings || {}).some(k => !['__type', 'isAiGenerated'].includes(k))) throw this.failure('Unsupported Buffer post settings.');
-    await this.client.channel(id, this.service);
+    await this.client.channel(id, this.service, integration.organizationId);
     const assets = (post.media || []).map(m => {
       const url = this.mediaUrl(m.path);
       return /\.(mp4|mov)$/i.test(new URL(url).pathname) ? { video: { url,
@@ -112,7 +114,7 @@ export abstract class BufferProvider extends SocialAbstract implements SocialPro
         const result = await this.client.query<{ createPost: { post?: { id: string }; __typename: string } }>(
           `mutation Create($input: CreatePostInput!) { createPost(input: $input) {
             __typename ... on PostActionSuccess { post { id } } ... on MutationError { message }
-          } }`, { input });
+          } }`, { input }, integration.organizationId);
         if (!result.createPost.post?.id) throw new Error('Rejected or unconfirmed');
         bufferPostId = result.createPost.post.id;
         await this.deliveries.accepted(deliveryId, bufferPostId);
@@ -125,9 +127,9 @@ export abstract class BufferProvider extends SocialAbstract implements SocialPro
   }
 
   override async checkPostStatus(_token: string, pending: { bufferPostId: string; channelId: string }, integration: Integration): Promise<PendingCheckResponse> {
-    assertBufferWorkspace(integration.organizationId);
+    await assertBufferWorkspace(integration.organizationId);
     const { post } = await this.client.query<{ post: { id: string; channelId: string; status: string; schedulingType: string; externalLink?: string } }>(
-      `query Status($input: PostInput!) { post(input: $input) { id channelId status schedulingType externalLink } }`, { input: { id: pending.bufferPostId } });
+      `query Status($input: PostInput!) { post(input: $input) { id channelId status schedulingType externalLink } }`, { input: { id: pending.bufferPostId } }, integration.organizationId);
     if (post.channelId !== integration.internalId || post.channelId !== pending.channelId) throw this.failure('Buffer post channel mismatch.');
     if (post.schedulingType !== 'automatic') throw this.failure('Buffer returned a manual reminder; publication is not confirmed.');
     if (post.status === 'sent') return { status: 'completed', postId: post.id, releaseURL: post.externalLink || '' };
