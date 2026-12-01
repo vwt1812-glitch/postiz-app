@@ -45,7 +45,7 @@ export const BufferChannelSelect = ({ identifier }: { identifier: string }) => {
   }, [identifier, revision]);
   if (configure) return <div className="flex flex-col gap-3">
     <p>Connect your own Buffer account to this Postiz workspace.</p>
-    <label>Buffer API key<input type="password" autoComplete="off" value={apiKey} onChange={e => setApiKey(e.target.value)} className="w-full bg-transparent border rounded p-2" /></label>
+    <label>Buffer API key<input type="password" autoComplete="off" value={apiKey} onChange={e => { setApiKey(e.target.value); setOrganizations([]); setBufferOrganizationId(''); }} className="w-full bg-transparent border rounded p-2" /></label>
     {!!organizations.length && <label>Buffer organization<select value={bufferOrganizationId} onChange={e => setBufferOrganizationId(e.target.value)}>
       <option value="">Choose an organization</option>
       {organizations.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}
