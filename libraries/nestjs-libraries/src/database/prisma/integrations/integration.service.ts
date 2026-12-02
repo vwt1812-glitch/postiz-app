@@ -16,6 +16,7 @@ import { NotificationService } from '@gitroom/nestjs-libraries/database/prisma/n
 import dayjs from 'dayjs';
 import { timer } from '@gitroom/helpers/utils/timer';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
+import { automationsEnabled } from '@gitroom/helpers/utils/automations.enabled';
 import {
   NotEnoughScopes,
   RefreshToken,
@@ -150,6 +151,90 @@ export class IntegrationService {
       customInstanceDetails,
       rootInternalId,
       expectedRootInternalId
+    );
+  }
+
+  saveScopes(org: string, id: string, scopes: string[]) {
+    return this._integrationRepository.saveScopes(org, id, scopes);
+  }
+
+  // Channels connected before their permissions were saved: the platform is
+  // asked what their token has, in the background and once a day at most per
+  // channel, so a channel that already has a permission is not asked to
+  // reconnect for it. Only when a feature needs them (automations).
+  async fillMissingScopes(
+    org: string,
+    integrations: Pick<
+      Integration,
+      'id' | 'scopes' | 'providerIdentifier' | 'disabled' | 'refreshNeeded'
+    >[]
+  ) {
+    if (!automationsEnabled()) {
+      return;
+    }
+
+    for (const integration of integrations) {
+      if (
+        integration.scopes ||
+        integration.disabled ||
+        integration.refreshNeeded ||
+        !this._integrationManager.getSocialIntegration(
+          integration.providerIdentifier
+        )?.grantedScopes
+      ) {
+        continue;
+      }
+
+      try {
+        if (
+          !(await ioRedis.set(
+            `fill_scopes:${integration.id}`,
+            '1',
+            'EX',
+            86400,
+            'NX'
+          ))
+        ) {
+          continue;
+        }
+
+        const full = await this._integrationRepository.getIntegrationById(
+          org,
+          integration.id
+        );
+        if (!full || full.scopes || full.deletedAt) {
+          continue;
+        }
+
+        const scopes = await this._integrationManager.getSocialIntegration(
+          full.providerIdentifier
+        ).grantedScopes!(full);
+        if (scopes?.length) {
+          await this._integrationRepository.fillScopes(org, full.id, scopes);
+        }
+      } catch (err) {
+        /** tried again tomorrow **/
+      }
+    }
+  }
+
+  // The permissions a channel has: the ones it was connected with, or for
+  // channels connected before they were saved, the required ones (a connect
+  // without them fails)
+  getGrantedScopes(integration: Pick<Integration, 'scopes' | 'providerIdentifier'>) {
+    try {
+      const scopes = JSON.parse(integration.scopes || 'null');
+      if (Array.isArray(scopes)) {
+        return scopes as string[];
+      }
+    } catch (err) {
+      /** saved before **/
+    }
+
+    return (
+      this._integrationManager.getSocialIntegration(
+        integration.providerIdentifier
+      )?.scopes || []
     );
   }
 
@@ -491,6 +576,26 @@ export class IntegrationService {
       org,
       String(getIntegrationInformation.id)
     );
+
+    // The account is already a channel of another provider (the other login
+    // of the same platform): updateIntegration only takes over a channel of
+    // the same provider, the save would fail on the unique account id
+    const connected =
+      await this._integrationRepository.getIntegrationByInternalId(
+        org,
+        String(getIntegrationInformation.id)
+      );
+    if (
+      connected &&
+      connected.id !== id &&
+      connected.providerIdentifier !== getIntegration.providerIdentifier
+    ) {
+      throw new HttpException(
+        'This account is already connected as another channel, please delete one of them first',
+        HttpStatus.BAD_REQUEST
+      );
+    }
+
     const saved = await this._integrationRepository.updateIntegration(
       id,
       {
@@ -705,15 +810,39 @@ export class IntegrationService {
           getIntegration.token,
           days
         );
+
+        // The same window one period earlier, for the comparison, when the
+        // provider can load it, for the ranges the app offers and only when
+        // there is something to compare. Otherwise no comparison.
+        const previousAnalytics =
+          integrationProvider.analyticsPreviousPeriod &&
+          loadAnalytics?.length &&
+          integrationProvider.analyticsDays?.().includes(days)
+            ? await integrationProvider
+                .analytics(
+                  getIntegration.internalId,
+                  getIntegration.token,
+                  days,
+                  days
+                )
+                .catch((): AnalyticsData[] => [])
+            : [];
+
+        const analytics = this.withPeriodTotals(
+          loadAnalytics,
+          previousAnalytics,
+          days
+        );
+
         await ioRedis.set(
           `integration:${org.id}:${integration}:${days}`,
-          JSON.stringify(loadAnalytics),
+          JSON.stringify(analytics),
           'EX',
           !process.env.NODE_ENV || process.env.NODE_ENV === 'development'
             ? 1
             : 3600
         );
-        return loadAnalytics;
+        return analytics;
       } catch (e) {
         if (e instanceof RefreshToken) {
           return this.checkAnalytics(org, integration, date, true);
@@ -722,6 +851,69 @@ export class IntegrationService {
     }
 
     return [];
+  }
+
+  // Each metric's value for the whole period (the sum of its points, their
+  // average or the latest one, as the provider says), and the same value one
+  // period earlier when it was loaded
+  withPeriodTotals(
+    analytics: AnalyticsData[],
+    previous: AnalyticsData[] = [],
+    days = 0
+  ): AnalyticsData[] {
+    return (analytics || []).map((metric) => {
+      const total = this.periodTotal(metric);
+      const earlier = previous.find((p) => p.label === metric.label);
+
+      // Platforms that report days late (YouTube, LinkedIn followers) return
+      // fewer days for the current period: compare the same number of days
+      // from the start of each period, not a full period with a partial one
+      const comparable =
+        earlier &&
+        metric.data?.length > 1 &&
+        earlier.data?.length > metric.data.length
+          ? { ...earlier, data: earlier.data.slice(0, metric.data.length) }
+          : earlier;
+
+      const before = days ? this.periodTotal(comparable) : undefined;
+
+      return {
+        ...metric,
+        ...(total !== undefined ? { total } : {}),
+        ...(before !== undefined
+          ? {
+              previous: {
+                total: before,
+                from: dayjs()
+                  .subtract(days * 2, 'day')
+                  .format('YYYY-MM-DD'),
+                to: dayjs().subtract(days, 'day').format('YYYY-MM-DD'),
+              },
+            }
+          : {}),
+      };
+    });
+  }
+
+  private periodTotal(metric?: AnalyticsData): string | undefined {
+    const values = (metric?.data || [])
+      .map((point) => Number(point.total))
+      .filter((point) => Number.isFinite(point));
+
+    if (!metric || !values.length) {
+      return undefined;
+    }
+
+    if (metric.aggregation === 'latest') {
+      return String(values[values.length - 1]);
+    }
+
+    const sum = values.reduce((all, point) => all + point, 0);
+    if (metric.average || metric.aggregation === 'average') {
+      return String(Math.round((sum / values.length) * 100) / 100);
+    }
+
+    return String(sum);
   }
 
   customers(orgId: string) {

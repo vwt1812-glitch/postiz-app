@@ -200,7 +200,14 @@ export class IntegrationRepository {
       (params.picture.indexOf(process.env.CLOUDFLARE_BUCKET_URL!) === -1 ||
         params.picture.indexOf(process.env.FRONTEND_URL!) === -1)
     ) {
-      params.picture = await this.storage.uploadSimple(params.picture);
+      // like a connect: a picture that can't be stored never fails the save,
+      // the channel keeps the picture it has
+      params.picture = await this.storage
+        .uploadSimple(params.picture)
+        .catch((err) => {
+          console.log('Failed to upload profile picture:', params.picture, err);
+          return undefined;
+        });
     }
 
     const stillPicked = {
@@ -216,6 +223,7 @@ export class IntegrationRepository {
         rootInternalId: true,
         refreshToken: true,
         tokenExpiration: true,
+        scopes: true,
       },
     });
 
@@ -283,6 +291,8 @@ export class IntegrationRepository {
         ...(fresh?.tokenExpiration
           ? { tokenExpiration: fresh.tokenExpiration }
           : {}),
+        // the permissions of the login that picked the page
+        ...(fresh?.scopes ? { scopes: fresh.scopes } : {}),
         disabled: false,
         deletedAt: null,
         refreshNeeded: false,
@@ -290,6 +300,35 @@ export class IntegrationRepository {
     });
 
     return count ? { id: existing ? existing.id : id } : null;
+  }
+
+  // only a channel that still has none saved: a reconnect in the meantime
+  // saved the newer ones
+  fillScopes(org: string, id: string, scopes: string[]) {
+    return this._integration.model.integration.updateMany({
+      where: {
+        id,
+        organizationId: org,
+        scopes: null,
+        deletedAt: null,
+      },
+      data: {
+        scopes: JSON.stringify(scopes),
+      },
+    });
+  }
+
+  // the permissions granted at connect, as the platform reported them
+  saveScopes(org: string, id: string, scopes: string[]) {
+    return this._integration.model.integration.updateMany({
+      where: {
+        id,
+        organizationId: org,
+      },
+      data: {
+        scopes: JSON.stringify(scopes),
+      },
+    });
   }
 
   disconnectChannel(org: string, id: string) {

@@ -127,6 +127,7 @@ export class NoAuthIntegrationsController {
       picture,
       username,
       additionalSettings,
+      scopes,
       // eslint-disable-next-line no-async-promise-executor
     } = await new Promise<AuthTokenDetails>(async (res) => {
       try {
@@ -168,6 +169,7 @@ export class NoAuthIntegrationsController {
               ...newAuth,
               refreshToken: auth.refreshToken,
               expiresIn: auth.expiresIn,
+              scopes: auth.scopes,
             });
           } catch (err: any) {
             return res({
@@ -288,6 +290,27 @@ export class NoAuthIntegrationsController {
       );
     }
 
+    // The guard skips this route (no org on the request), and the plan was
+    // checked when the auth URL was made, up to an hour ago
+    if (
+      !(await this._integrationService.getIntegrationByInternalId(
+        org.id,
+        String(id)
+      ))
+    ) {
+      const ability = await this._permissionsService.check(
+        org.id,
+        org.createdAt,
+        'USER',
+        [[AuthorizationActions.Create, Sections.CHANNEL]]
+      );
+      if (!ability.can(AuthorizationActions.Create, Sections.CHANNEL)) {
+        throw new NotEnoughScopes(
+          'This Postiz workspace reached the channel limit of its plan, it has to be upgraded before another channel can be added'
+        );
+      }
+    }
+
     const createUpdate =
       await this._integrationService.createOrUpdateIntegration(
         additionalSettings,
@@ -325,6 +348,13 @@ export class NoAuthIntegrationsController {
             ? String(id)
             : undefined)
       );
+
+    // lets the dashboard ask for a reconnect when a feature needs more
+    if (scopes) {
+      await this._integrationService
+        .saveScopes(org.id, createUpdate.id, scopes)
+        .catch(() => {});
+    }
 
     this._refreshIntegrationService
       .startRefreshWorkflow(org.id, createUpdate.id, integrationProvider)
